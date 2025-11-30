@@ -1,0 +1,383 @@
+// 11/25 - 沒有Row Capacity 追蹤
+void Legalizer::AlignInstancesToRows() {
+  const double row_height = Site::height();
+  const RowId bottom_row_id(0);
+  const RowId top_row_id(database_.num_rows() - 1);
+
+  // Align instances from left to right.
+  SortInstancesByX();
+
+  for (int i = 0; i < database_.num_instances(); ++i) {
+    const InstanceId current_instance_id =
+        x_and_instance_id_sorted_by_x_[i].second;
+    Instance& current_instance = database_.instance(current_instance_id);
+
+    if (current_instance.is_fixed()) {
+      continue;
+    }
+
+    const int current_instance_row_height =
+        current_instance.num_sub_instances();
+
+    const RowId nearest_row_id(
+        static_cast<int>((current_instance.position().y() + 0.5 * row_height -
+                          database_.die_rect().min_corner().y()) /
+                         row_height));
+
+    // Find best row.
+
+    RowId best_row_id = nearest_row_id;
+
+    vector<IntervalId> best_interval_ids;
+    double best_x = current_instance.position().x();
+    double best_cost = numeric_limits<double>::max();
+
+    RowId current_row_id = nearest_row_id;
+    for (int j = 0; j < 2 * database_.num_rows(); ++j) {
+      if (j % 2 == 0) {
+        current_row_id += j;
+      } else {
+        current_row_id -= j;
+      }
+
+      if (current_row_id < bottom_row_id ||
+          current_row_id > top_row_id - current_instance_row_height + 1) {
+        continue;
+      }
+
+			// 10/01 update: SR cell 不能從 pseudo row 開始
+			if (current_instance_row_height == 2 && current_row_id % 2 == 1) {
+				continue;
+			}
+
+			EdgeType edge_type = current_instance.left_edge_type();
+			int mod_row_4 = current_row_id % 4;
+			if (edge_type == EdgeType(2) && (mod_row_4 == 0 || mod_row_4 == 1)) {
+					// p-type: bottom row必須在power rail (2, 3, 6, 7, ...)
+					continue;
+			} else if (edge_type == EdgeType(1) && (mod_row_4 == 2 || mod_row_4 == 3) ) {
+					// n-type: bottom row必須在ground rail (0, 1, 4, 5, 8, ...)
+					continue;
+			}
+
+      const Row& current_row = database_.row(current_row_id);
+      const double current_row_y = current_row.position().y();
+      const double y_intrinsic_displacement =
+          abs(current_instance.global_placed_position().y() - current_row_y);
+
+      if (y_intrinsic_displacement >= best_cost) {
+        break;
+      }
+
+      // Meet P/G rail constraints.
+
+      bool is_pg_rail_correct = true;
+
+      // Only consider the rails on metal 1.
+      if (current_row.has_rail_on_layer(LayerId(0))) {
+        const RailId rail_id = current_row.rail_id_on_layer(LayerId(0));
+        const Rail& rail = database_.rail(rail_id);
+
+        // 10/01 update: Wrong rail alignments of even-row-height instances resolved by just flipping vertically.
+        if (current_instance_row_height % 2 == 0) {
+          bool rail_mismatch = (current_instance.is_bottom_ground() && rail.type() == NetType::POWER) ||
+                              (!current_instance.is_bottom_ground() && rail.type() == NetType::GROUND);
+          
+          if (rail_mismatch) {
+            current_instance.FlipVertically();
+            is_pg_rail_correct = true;
+          }
+        }
+      }
+
+      if (!is_pg_rail_correct) {
+        continue;
+      }
+
+      // Meet fence region constraints.
+
+      bool has_interval_of_current_instance_fence_region = true;
+
+      for (int k = 0; k < current_instance_row_height; ++k) {
+        const RowId row_id(current_row_id + k);
+        const Row& row = database_.row(row_id);
+
+        if (!row.has_interval_of_fence_region(
+                current_instance.fence_region_id())) {
+          has_interval_of_current_instance_fence_region = false;
+        }
+
+        if (!has_interval_of_current_instance_fence_region) {
+          break;
+        }
+      }
+
+      if (!has_interval_of_current_instance_fence_region) {
+        continue;
+      }
+
+      // Compute cost.
+
+      const double overlap_weight = 3.0;
+			const double vertical_dead_space_weight = 4.0;  // 11/05 update: Dead area權重
+			const double horizontal_dead_space_weight = 0.0;  // 11/05 update: Dead area權重
+
+			// 計算死區
+			// double vertical_dead_space = 0.0;
+			double horizontal_dead_space = 0.0;
+
+      vector<IntervalId> interval_ids;
+
+      bool can_be_placed_directly = true;
+      for (int k = 0; k < current_instance_row_height; ++k) {
+        const RowId row_id(current_row_id + k);
+        const Row& row = database_.row(row_id);
+
+        if (row.has_interval_of_fence_region_before(
+                current_instance.fence_region_id(),
+                current_instance.position().x() + current_instance.width())
+						) {
+          const IntervalId interval_id = row.interval_id_of_fence_region_before(
+              current_instance.fence_region_id(),
+              current_instance.position().x() + current_instance.width());
+          const Interval& interval = database_.interval(interval_id);
+
+          interval_ids.push_back(interval_id);
+
+          if (interval.end() - interval.begin() < current_instance.width()) {
+            can_be_placed_directly = false;
+          }
+
+          if (interval.end() <= current_instance.position().x()) {
+            can_be_placed_directly = false;
+          }
+        } else {
+          can_be_placed_directly = false;
+        }
+
+        if (!can_be_placed_directly) {
+          break;
+        }
+      }
+
+      if (can_be_placed_directly) {
+        double min_interval_end = numeric_limits<double>::max();
+        for (IntervalId id : interval_ids) {
+          const Interval& interval = database_.interval(id);
+
+          if (interval.end() < min_interval_end) {
+            min_interval_end = interval.end();
+          }
+        }
+
+        double max_interval_begin = 0.0;
+        for (IntervalId id : interval_ids) {
+          const Interval& interval = database_.interval(id);
+
+          if (interval.begin() > max_interval_begin) {
+            max_interval_begin = interval.begin();
+          }
+        }
+
+        double current_instance_new_x = current_instance.position().x();
+        if (current_instance_new_x + current_instance.width() >
+            min_interval_end) {
+          current_instance_new_x = min_interval_end - current_instance.width();
+        } else if (current_instance_new_x < max_interval_begin) {
+          current_instance_new_x = max_interval_begin;
+        }
+        const double x_intrinsic_displacement =
+            abs(current_instance_new_x - current_instance.position().x());
+
+        double overlap = 0.0;
+        for (IntervalId id : interval_ids) {
+          const Interval& interval = database_.interval(id);
+
+          overlap += interval.ComputeAccumulatedOverlap(
+              current_instance_new_x, current_instance.width());
+        }
+
+				// 11/05 update: 計算死區
+        double vertical_dead_space = 
+						CalculateVerticalDeadSpace(current_instance_id, current_row_id, current_instance_new_x);
+
+        const double cost = y_intrinsic_displacement + x_intrinsic_displacement + 
+														overlap_weight * overlap +
+														vertical_dead_space_weight * vertical_dead_space + 
+														horizontal_dead_space_weight * horizontal_dead_space;
+
+        if (cost < best_cost) {
+          best_cost = cost;
+          best_x = current_instance_new_x;
+          best_row_id = current_row_id;
+          best_interval_ids = interval_ids;
+        }
+      }
+
+      interval_ids.clear();
+
+      bool can_be_placed_on_previous_interval = true;
+      for (int k = 0; k < current_instance_row_height; ++k) {
+        const RowId row_id(current_row_id + k);
+        const Row& row = database_.row(row_id);
+
+        if (row.has_interval_of_fence_region_before(
+                current_instance.fence_region_id(),
+                current_instance.position().x())) {
+          const IntervalId interval_id = row.interval_id_of_fence_region_before(
+              current_instance.fence_region_id(),
+              current_instance.position().x());
+          const Interval& interval = database_.interval(interval_id);
+
+          interval_ids.push_back(interval_id);
+
+          if (interval.end() - interval.begin() < current_instance.width()) {
+            can_be_placed_on_previous_interval = false;
+          }
+
+          if (interval.end() > current_instance.position().x()) {
+            can_be_placed_on_previous_interval = false;
+          }
+        } else {
+          can_be_placed_on_previous_interval = false;
+        }
+
+        if (!can_be_placed_on_previous_interval) {
+          break;
+        }
+      }
+
+      if (can_be_placed_on_previous_interval) {
+        double min_interval_end = numeric_limits<double>::max();
+        for (IntervalId id : interval_ids) {
+          const Interval& interval = database_.interval(id);
+
+          if (interval.end() < min_interval_end) {
+            min_interval_end = interval.end();
+          }
+        }
+
+        const double current_instance_new_x =
+            min_interval_end - current_instance.width();
+        const double x_intrinsic_displacement =
+            abs(current_instance_new_x - current_instance.position().x());
+
+        double overlap = 0.0;
+        for (IntervalId id : interval_ids) {
+          const Interval& interval = database_.interval(id);
+
+          overlap += interval.ComputeAccumulatedOverlap(
+              current_instance_new_x, current_instance.width());
+        }
+
+        // 11/05 update: 計算死區
+        double vertical_dead_space = 
+						CalculateVerticalDeadSpace(current_instance_id, current_row_id, current_instance_new_x);
+
+        const double cost = y_intrinsic_displacement + x_intrinsic_displacement + 
+														overlap_weight * overlap +
+														vertical_dead_space_weight * vertical_dead_space + 
+														horizontal_dead_space_weight * horizontal_dead_space;
+
+        if (cost < best_cost) {
+          best_cost = cost;
+          best_x = current_instance_new_x;
+          best_row_id = current_row_id;
+          best_interval_ids = interval_ids;
+        }
+      }
+
+      interval_ids.clear();
+
+      bool can_be_placed_on_next_interval = true;
+      for (int k = 0; k < current_instance_row_height; ++k) {
+        const RowId row_id(current_row_id + k);
+        const Row& row = database_.row(row_id);
+
+        if (row.has_interval_of_fence_region_after(
+                current_instance.fence_region_id(),
+                current_instance.position().x() + current_instance.width())) {
+          const IntervalId interval_id = row.interval_id_of_fence_region_after(
+              current_instance.fence_region_id(),
+              current_instance.position().x() + current_instance.width());
+          const Interval& interval = database_.interval(interval_id);
+
+          interval_ids.push_back(interval_id);
+
+          if (interval.end() - interval.begin() < current_instance.width()) {
+            can_be_placed_on_next_interval = false;
+          }
+        } else {
+          can_be_placed_on_next_interval = false;
+        }
+
+        if (!can_be_placed_on_next_interval) {
+          break;
+        }
+      }
+
+      if (can_be_placed_on_next_interval) {
+        double max_interval_begin = 0.0;
+        for (IntervalId id : interval_ids) {
+          const Interval& interval = database_.interval(id);
+
+          if (interval.begin() > max_interval_begin) {
+            max_interval_begin = interval.begin();
+          }
+        }
+
+        const double current_instance_new_x = max_interval_begin;
+        const double x_intrinsic_displacement =
+            abs(current_instance_new_x - current_instance.position().x());
+
+        double overlap = 0.0;
+        for (IntervalId id : interval_ids) {
+          const Interval& interval = database_.interval(id);
+
+          overlap += interval.ComputeAccumulatedOverlap(
+              current_instance_new_x, current_instance.width());
+        }
+
+        // 11/05 update: 計算死區
+        double vertical_dead_space = 
+						CalculateVerticalDeadSpace(current_instance_id, current_row_id, current_instance_new_x);
+
+        const double cost = y_intrinsic_displacement + x_intrinsic_displacement + 
+														overlap_weight * overlap +
+														vertical_dead_space_weight * vertical_dead_space + 
+														horizontal_dead_space_weight * horizontal_dead_space;
+
+        if (cost < best_cost) {
+          best_cost = cost;
+          best_x = current_instance_new_x;
+          best_row_id = current_row_id;
+          best_interval_ids = interval_ids;
+        }
+      }
+    }
+    
+    // Save best result.
+
+    const Row& best_row = database_.row(best_row_id);
+
+    if (current_instance.orientation() != best_row.orientation()) {
+      current_instance.FlipVertically();
+    }
+
+    current_instance.set_position(Point(best_x, best_row.position().y()));
+
+    for (int j = 0; j < current_instance.num_sub_instances(); ++j) {
+      const SubInstanceId sub_instance_id = current_instance.sub_instance_id(j);
+      const IntervalId interval_id = best_interval_ids.at(j);
+      SubInstance& sub_instance = database_.sub_instance(sub_instance_id);
+      Interval& interval = database_.interval(interval_id);
+
+      sub_instance.set_position(
+          Point(best_x, best_row.position().y() + j * row_height));
+
+      sub_instance.set_interval_id(interval_id);
+      interval.add_sub_instance_id(sub_instance_id, best_x,
+                                   sub_instance.width());
+    }
+  }
+}
